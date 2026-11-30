@@ -4,3 +4,4 @@ pydantic
 pyserial
 pymodbus>=3.6
 openpyxl
+pymysql

@@ -1,14 +1,23 @@
 import { useEffect, useRef, useState } from "react";
 import { API, SETTINGS_KEY, RECONNECT_MS } from "../config";
 
-const loadSaved = () => {
-  try { return JSON.parse(localStorage.getItem(SETTINGS_KEY)) || {}; }
-  catch { return {}; }
+// every machine keeps its own saved settings (port, model, auto-reconnect ...)
+const keyFor = (id) => `${SETTINGS_KEY}_m${id}`;
+const loadSaved = (id) => {
+  try {
+    const s = JSON.parse(localStorage.getItem(keyFor(id)));
+    if (s) return s;
+    // machine 1 picks up the settings saved by the old single-machine version
+    if (id === 1) return JSON.parse(localStorage.getItem(SETTINGS_KEY)) || {};
+  } catch {}
+  return {};
 };
 
-/* PLC connection: settings, live data, connect / disconnect, auto-reconnect */
-export function usePlc(addLog) {
-  const [saved] = useState(loadSaved); // settings saved from last time (read once)
+/* PLC connection of ONE machine: settings, live data, connect / disconnect, auto-reconnect.
+   Render the machine view with key={machineId} so this hook starts fresh when the machine changes. */
+export function usePlc(addLog, machineId = 1) {
+  const q = `machine=${machineId}`;
+  const [saved] = useState(() => loadSaved(machineId)); // settings saved from last time (read once)
 
   const [models, setModels] = useState([]);
   const [ports, setPorts] = useState([]);
@@ -24,11 +33,12 @@ export function usePlc(addLog) {
   const connectedRef = useRef(false);
 
   const loadPorts = () =>
-    fetch(`${API}/ports`)
+    fetch(`${API}/ports?${q}`)
       .then((r) => r.json())
       .then((p) => {
         setPorts(p);
-        setPort((cur) => cur || (p[0] ? p[0].port : ""));
+        // default: this machine's network PLC, otherwise the first port
+        setPort((cur) => cur || (p.find((x) => x.port.startsWith("TCP:")) || p[0] || {}).port || "");
       })
       .catch(() => setMsg("The Python backend is not running. Start it with: python -m uvicorn main:app --port 8000"));
 
@@ -52,7 +62,7 @@ export function usePlc(addLog) {
   const connect = async (silent = false) => {
     if (!silent) setMsg("");
     try {
-      const r = await fetch(`${API}/connect`, {
+      const r = await fetch(`${API}/connect?${q}`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ model, port, baud: Number(baud), parity, slave: Number(slave) }),
@@ -60,10 +70,10 @@ export function usePlc(addLog) {
       if (!r.ok) {
         if (!silent) setMsg((await r.json()).detail);
       } else if (silent) {
-        addLog(`${port} auto-reconnected`);
+        addLog(`Machine ${machineId}: ${port} auto-reconnected`);
       } else {
         setMsg("Connected.");
-        addLog(`${port} connected`);
+        addLog(`Machine ${machineId}: ${port} connected`);
         setAuto(true);
       }
     } catch {
@@ -74,8 +84,8 @@ export function usePlc(addLog) {
   const disconnect = async () => {
     setAuto(false); // user disconnected on purpose, so stop auto-reconnect
     try {
-      await fetch(`${API}/disconnect`, { method: "POST" });
-      addLog("Disconnected");
+      await fetch(`${API}/disconnect?${q}`, { method: "POST" });
+      addLog(`Machine ${machineId}: disconnected`);
       setMsg("Disconnected.");
     } catch {
       setMsg("Cannot reach the backend.");
@@ -91,14 +101,14 @@ export function usePlc(addLog) {
   // save settings every time they change
   useEffect(() => {
     try {
-      localStorage.setItem(SETTINGS_KEY, JSON.stringify({ model, port, baud, parity, slave, auto }));
+      localStorage.setItem(keyFor(machineId), JSON.stringify({ model, port, baud, parity, slave, auto }));
     } catch {}
   }, [model, port, baud, parity, slave, auto]);
 
   // poll live data every second
   useEffect(() => {
     const t = setInterval(() => {
-      fetch(`${API}/data`).then((r) => r.json()).then(setData).catch(() => setData(null)); // backend down -> show disconnected
+      fetch(`${API}/data?${q}`).then((r) => r.json()).then(setData).catch(() => setData(null)); // backend down -> show disconnected
     }, 1000);
     return () => clearInterval(t);
   }, []);
@@ -107,7 +117,7 @@ export function usePlc(addLog) {
   useEffect(() => {
     if (!data) return;
     Object.entries(data.y).forEach(([k, v]) => {
-      if (k in prevY.current && prevY.current[k] !== v) addLog(`${k} ${v ? "ON" : "OFF"}`);
+      if (k in prevY.current && prevY.current[k] !== v) addLog(`Machine ${machineId}: ${k} ${v ? "ON" : "OFF"}`);
     });
     prevY.current = { ...data.y };
   }, [data]);
@@ -134,6 +144,7 @@ export function usePlc(addLog) {
   }, [auto, model, port, baud, parity, slave]);
 
   return {
+    machineId,
     models, ports, model, port, baud, parity, slave, auto, data, msg,
     connected, modelName,
     setPort, setBaud, setParity, setSlave,
