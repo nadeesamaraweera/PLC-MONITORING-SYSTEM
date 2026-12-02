@@ -59,7 +59,10 @@ MODELS = [
 ]
 
 # ---- Default register map: PLC name -> register number (before the base) -----
-DEFAULT_D_MAP = {"D10": 10, "D15": 15, "D20": 20, "D90": 90}
+DEFAULT_D_MAP = {
+    "D10": 10, "D11": 11, "D12": 12, "D13": 13, "D14": 14,
+    "D15": 15, "D16": 16, "D17": 17, "D20": 20, "D90": 90,
+}
 DEFAULT_Y_MAP = {"Y000": 0, "Y001": 1, "Y002": 2, "Y003": 3}   # must stay contiguous
 
 LOG_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs")

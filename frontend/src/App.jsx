@@ -2,8 +2,6 @@ import { useEffect, useState } from "react";
 import { FONT } from "./config";
 import { useEventLog } from "./hooks/useEventLog";
 import { usePlc } from "./hooks/usePlc";
-import { useLogging } from "./hooks/useLogging";
-import { useAlarms } from "./hooks/useAlarms";
 import { useTags } from "./hooks/useTags";
 import { useControl } from "./hooks/useControl";
 import { useMachines } from "./hooks/useMachines";
@@ -12,12 +10,6 @@ import Overview from "./components/Overview";
 import ConnectionPanel from "./components/ConnectionPanel";
 import RegistersPanel from "./components/RegistersPanel";
 import OutputsPanel from "./components/OutputsPanel";
-import AlarmBanner from "./components/AlarmBanner";
-import AlarmsPanel from "./components/AlarmsPanel";
-import LoggingPanel from "./components/LoggingPanel";
-import EventLog from "./components/EventLog";
-import TrendChart from "./components/TrendChart";
-import TagsPanel from "./components/TagsPanel";
 
 /* ---------- Theme colors (light / dark auto) - passed to every component as T ---------- */
 const LIGHT = {
@@ -67,35 +59,24 @@ const loadView = () => {
 };
 
 /* Everything for ONE machine. App renders it with key={machineId}, so all hooks
-   (connection, logging, control, alarms) start fresh for the selected machine. */
-function MachineView({ T, machineId, log, addLog }) {
+   (connection, control) start fresh for the selected machine.
+   Only 3 panels: PLC connection, Data registers, Outputs. */
+function MachineView({ T, machineId, addLog }) {
   const plc = usePlc(addLog, machineId);
-  const logging = useLogging(addLog, machineId);
   const tags = useTags(); // register names, units, scaling, gauge range
   const control = useControl(machineId); // PIN-protected output control
-  // expectConnected: the PLC should be connected (auto-reconnect on) but is not -> COMM LOST alarm
-  const alarms = useAlarms(plc.data, addLog, tags, plc.auto && !plc.connected);
-
   return (
-    <>
-      <AlarmBanner T={T} active={alarms.active} onAckAll={alarms.ackAll} />
-      <main style={{ width: "100%", paddingBottom: 40 }}>
-        <ConnectionPanel T={T} plc={plc} />
-        <RegistersPanel T={T} data={plc.data} active={alarms.active} tags={tags} />
-        <OutputsPanel T={T} data={plc.data} control={control} addLog={addLog} />
-        <AlarmsPanel T={T} data={plc.data} alarms={alarms} tags={tags} />
-        <TrendChart T={T} data={plc.data} connected={!!plc.data} tags={tags} />
-        <TagsPanel T={T} data={plc.data} tags={tags} />
-        <LoggingPanel T={T} logging={logging} />
-        <EventLog T={T} log={log} />
-      </main>
-    </>
+    <main style={{ width: "100%", paddingBottom: 40 }}>
+      <ConnectionPanel T={T} plc={plc} />
+      <RegistersPanel T={T} data={plc.data} active={{}} tags={tags} />
+      <OutputsPanel T={T} data={plc.data} control={control} addLog={addLog} />
+    </main>
   );
 }
 
 export default function App() {
   const T = useTheme();
-  const { log, addLog } = useEventLog();
+  const { addLog } = useEventLog();
   const machines = useMachines();
   const [view, setView] = useState(loadView); // "overview" or a machine id
 
@@ -119,7 +100,7 @@ export default function App() {
       {view === "overview" ? (
         <Overview T={T} machines={machines} onOpen={select} />
       ) : (
-        <MachineView key={view} T={T} machineId={view} log={log} addLog={addLog} />
+        <MachineView key={view} T={T} machineId={view} addLog={addLog} />
       )}
     </>
   );
