@@ -3,7 +3,7 @@ import { LOGO_SRC, NUM } from "../config";
 
 /* Header: logo, machine dropdown (Overview / Machine 1 / Machine 2 ...), status pill, clock.
    Status comes from the machines list (/api/overview), so it works on every page. */
-export default function Header({ machines = [], selectedId = 1, onSelect }) {
+export default function Header({ machines = [], selectedId = 1, onSelect, onAddMachine }) {
   const [clock, setClock] = useState(new Date());
 
   // the clock has its own state, so only the header re-renders every second
@@ -47,6 +47,10 @@ export default function Header({ machines = [], selectedId = 1, onSelect }) {
       background: "rgba(255,255,255,.92)", border: "1px solid rgba(0,0,0,.2)", borderRadius: 8,
       padding: "8px 12px", fontSize: ".95rem", fontWeight: 600, color: "#0b2a3a", cursor: "pointer",
     },
+    add: {
+      background: "#0a6c8c", border: "1px solid #0a6c8c", borderRadius: 8,
+      padding: "8px 12px", fontSize: ".95rem", fontWeight: 600, color: "#fff", cursor: "pointer",
+    },
     pill: {
       display: "flex", alignItems: "center", gap: 9, color: "#fff", fontSize: ".9rem",
       background: "rgba(255,255,255,.12)", border: "1px solid rgba(255,255,255,.3)",
@@ -83,6 +87,8 @@ export default function Header({ machines = [], selectedId = 1, onSelect }) {
             </option>
           ))}
         </select>
+
+        <button type="button" style={S.add} onClick={onAddMachine}>Add Siemens PLC</button>
 
         <div style={S.pill}>
           <i style={S.dot} />

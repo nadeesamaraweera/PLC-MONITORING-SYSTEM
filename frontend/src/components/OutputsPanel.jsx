@@ -18,6 +18,16 @@ export default function OutputsPanel({ T, data, control, addLog }) {
     if (!connected && unlocked) control.lock();
   }, [connected]);
 
+  if (data?.protocol === "s7") {
+    return (
+      <Section T={T} i={2} title="Outputs" note="Disabled for Siemens PLCs">
+        <div style={{ padding: "14px 20px 22px", color: T.mute }}>
+          Siemens output control is disabled until a verified output address map is configured.
+        </div>
+      </Section>
+    );
+  }
+
   const doUnlock = async () => {
     if (!pin) return;
     const r = await control.unlock(pin);

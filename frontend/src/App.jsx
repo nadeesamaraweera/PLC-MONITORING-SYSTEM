@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { FONT } from "./config";
+import { API, FONT } from "./config";
 import { useEventLog } from "./hooks/useEventLog";
 import { usePlc } from "./hooks/usePlc";
 import { useTags } from "./hooks/useTags";
@@ -10,6 +10,7 @@ import Overview from "./components/Overview";
 import ConnectionPanel from "./components/ConnectionPanel";
 import RegistersPanel from "./components/RegistersPanel";
 import OutputsPanel from "./components/OutputsPanel";
+import AddPlcModal from "./components/AddPlcModal";
 
 /* ---------- Theme colors (light / dark auto) - passed to every component as T ---------- */
 const LIGHT = {
@@ -61,13 +62,13 @@ const loadView = () => {
 /* Everything for ONE machine. App renders it with key={machineId}, so all hooks
    (connection, control) start fresh for the selected machine.
    Only 3 panels: PLC connection, Data registers, Outputs. */
-function MachineView({ T, machineId, addLog }) {
-  const plc = usePlc(addLog, machineId);
+function MachineView({ T, machineId, machine, addLog }) {
+  const plc = usePlc(addLog, machineId, machine);
   const tags = useTags(); // register names, units, scaling, gauge range
   const control = useControl(machineId); // PIN-protected output control
   return (
     <main style={{ width: "100%", paddingBottom: 40 }}>
-      <ConnectionPanel T={T} plc={plc} />
+      <ConnectionPanel T={T} plc={plc} machine={machine} />
       <RegistersPanel T={T} data={plc.data} active={{}} tags={tags} />
       <OutputsPanel T={T} data={plc.data} control={control} addLog={addLog} />
     </main>
@@ -79,10 +80,22 @@ export default function App() {
   const { addLog } = useEventLog();
   const machines = useMachines();
   const [view, setView] = useState(loadView); // "overview" or a machine id
+  const [addingMachine, setAddingMachine] = useState(false);
 
   const select = (v) => {
     setView(v);
     try { localStorage.setItem(VIEW_KEY, String(v)); } catch {}
+  };
+
+  const addMachine = async (machine) => {
+    const response = await fetch(`${API}/machines`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(machine),
+    });
+    const result = await response.json();
+    if (!response.ok) throw new Error(result.detail || "Could not add the Siemens PLC.");
+    select(result.id);
   };
 
   // page background / text color (body)
@@ -96,11 +109,23 @@ export default function App() {
   return (
     <>
       <style>{globalCss(T)}</style>
-      <Header machines={machines} selectedId={view} onSelect={select} />
+      <Header
+        machines={machines}
+        selectedId={view}
+        onSelect={select}
+        onAddMachine={() => setAddingMachine(true)}
+      />
+      {addingMachine && <AddPlcModal T={T} onSave={addMachine} onClose={() => setAddingMachine(false)} />}
       {view === "overview" ? (
         <Overview T={T} machines={machines} onOpen={select} />
       ) : (
-        <MachineView key={view} T={T} machineId={view} addLog={addLog} />
+        <MachineView
+          key={view}
+          T={T}
+          machineId={view}
+          machine={machines.find((item) => item.id === view)}
+          addLog={addLog}
+        />
       )}
     </>
   );

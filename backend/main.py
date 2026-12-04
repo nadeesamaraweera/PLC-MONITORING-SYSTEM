@@ -1,4 +1,4 @@
-"""PLC dashboard backend (multi-machine): FastAPI + pymodbus.
+"""PLC dashboard backend (multi-machine): FastAPI + pymodbus + python-snap7.
 
 Run:  uvicorn main:app --reload --port 8000
       (other PCs on the network: uvicorn main:app --host 0.0.0.0 --port 8000)
@@ -12,7 +12,9 @@ Output control PIN (CHANGE IT):
       then start uvicorn in the same window.
 """
 import csv
+import ipaddress
 import io
+import json
 import os
 import random
 import secrets
@@ -24,9 +26,10 @@ from datetime import datetime
 from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, StreamingResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from serial.tools import list_ports
 from pymodbus.client import ModbusSerialClient, ModbusTcpClient
+from snap7 import Client as Snap7Client
 from openpyxl import Workbook
 from openpyxl.styles import Font
 
@@ -64,9 +67,19 @@ DEFAULT_D_MAP = {
     "D15": 15, "D16": 16, "D17": 17, "D20": 20, "D90": 90,
 }
 DEFAULT_Y_MAP = {"Y000": 0, "Y001": 1, "Y002": 2, "Y003": 3}   # must stay contiguous
+S7_MODELS = {
+    "s7-1200": "Siemens S7-1200",
+    "s7-1500": "Siemens S7-1500",
+    "et200sp": "Siemens ET 200SP CPU",
+    "s7-300": "Siemens S7-300",
+    "s7-400": "Siemens S7-400",
+}
+S7_D_MAP = {f"D{i + 10}": i * 2 for i in range(10)}
 
 LOG_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs")
 os.makedirs(LOG_DIR, exist_ok=True)
+MACHINES_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "machines.json")
+MACHINES_LOCK = threading.RLock()
 
 
 class Machine:
@@ -77,16 +90,22 @@ class Machine:
         self.name = cfg["name"]
         self.ip = cfg.get("ip", "")
         self.tcp_port = cfg.get("tcp_port", 2000)
+        self.protocol = cfg.get("protocol", "modbus")
+        self.model = cfg.get("model")
+        self.rack = cfg.get("rack")
+        self.slot = cfg.get("slot")
+        self.db = cfg.get("db")
         self.d_map = cfg.get("d_map", DEFAULT_D_MAP)
         self.y_map = cfg.get("y_map", DEFAULT_Y_MAP)
-        self.state = {"connected": False, "demo": False, "error": None, "model": None,
+        self.state = {"connected": False, "demo": False, "error": None, "model": self.model,
+                      "protocol": self.protocol,
                       "d": {k: None for k in self.d_map},      # None = no value yet -> dashboard shows "--"
                       "y": {k: False for k in self.y_map}, "updated": None}
         self.port = None
         self.client = None
         self.stop = threading.Event()
         self.thread = None
-        self.io_lock = threading.Lock()                  # one Modbus request at a time (poll + write)
+        self.io_lock = threading.Lock()                  # one PLC request at a time (poll + write)
         self.conn = {"slave": 1, "y_base": 0, "demo": False}
         # CSV log (machine 1 keeps the old file name)
         suffix = "" if self.id == 1 else f"_m{self.id}"
@@ -100,19 +119,61 @@ class Machine:
     def tcp_id(self):
         return f"TCP:{self.ip}:{self.tcp_port}"
 
+    @property
+    def s7_port_id(self):
+        return f"S7:{self.ip}:{self.tcp_port}"
+
     def clear_values(self):
         self.state["d"] = {k: None for k in self.d_map}
         self.state["y"] = {k: False for k in self.y_map}
 
     def summary(self):
-        return {"id": self.id, "name": self.name, "ip": self.ip, **self.state}
+        return {
+            "id": self.id, "name": self.name, "ip": self.ip, "protocol": self.protocol,
+            "tcp_port": self.tcp_port, "rack": self.rack, "slot": self.slot, "db": self.db,
+            "s7_port_id": self.s7_port_id if self.protocol == "s7" else None,
+            "model_name": S7_MODELS.get(self.model, self.model), **self.state,
+        }
 
 
+def _load_saved_machines():
+    if not os.path.exists(MACHINES_FILE):
+        return []
+    try:
+        with open(MACHINES_FILE, encoding="utf-8") as f:
+            configs = json.load(f)
+    except (OSError, json.JSONDecodeError) as e:
+        raise RuntimeError(f"Cannot load saved Siemens PLCs from {MACHINES_FILE}: {e}") from e
+    if not isinstance(configs, list):
+        raise RuntimeError(f"Saved Siemens PLC configuration must be a JSON list: {MACHINES_FILE}")
+    return configs
+
+
+def _save_machines(configs):
+    temp_path = MACHINES_FILE + ".tmp"
+    try:
+        with open(temp_path, "w", encoding="utf-8") as f:
+            json.dump(configs, f, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(temp_path, MACHINES_FILE)
+    except OSError:
+        if os.path.exists(temp_path):
+            os.remove(temp_path)
+        raise
+
+
+SAVED_S7_MACHINES = _load_saved_machines()
 MACHINES = {c["id"]: Machine(c) for c in MACHINES_CFG}
+for saved_cfg in SAVED_S7_MACHINES:
+    if saved_cfg.get("protocol") != "s7" or saved_cfg["id"] in MACHINES:
+        raise RuntimeError(f"Invalid or duplicate saved Siemens PLC configuration: {saved_cfg!r}")
+    MACHINES[saved_cfg["id"]] = Machine(saved_cfg)
 
 
 def get_machine(mid) -> Machine:
-    m = MACHINES.get(mid)
+    with MACHINES_LOCK:
+        m = MACHINES.get(mid)
     if m is None:
         raise HTTPException(404, f"Unknown machine {mid}.")
     return m
@@ -120,10 +181,20 @@ def get_machine(mid) -> Machine:
 
 class ConnectRequest(BaseModel):
     model: str
-    port: str            # e.g. "COM3", "/dev/ttyUSB0", "TCP:192.168.1.200:2000" or "DEMO"
+    port: str            # Modbus, S7, or DEMO connection identifier
     baud: int = 9600
     parity: str = "N"    # N / E / O
     slave: int = 1
+
+
+class S7MachineRequest(BaseModel):
+    name: str = Field(min_length=1, max_length=64)
+    model: str
+    ip: str
+    port: int = Field(default=102, ge=1, le=65535)
+    rack: int = Field(ge=0, le=7)
+    slot: int = Field(ge=0, le=31)
+    db: int = Field(ge=1, le=65535)
 
 
 def _call(fn, *args, slave, **kwargs):
@@ -134,8 +205,18 @@ def _call(fn, *args, slave, **kwargs):
         return fn(*args, slave=slave, **kwargs)
 
 
+def decode_s7_words(payload, mapping=S7_D_MAP):
+    required_size = max(mapping.values(), default=-2) + 2
+    if len(payload) < required_size:
+        raise IOError(f"Siemens DB read returned {len(payload)} bytes; expected at least {required_size}.")
+    return {
+        name: int.from_bytes(payload[offset:offset + 2], byteorder="big", signed=False)
+        for name, offset in mapping.items()
+    }
+
+
 def poll_loop(m, slave, client, stop, demo, d_base, y_base):
-    """Reads all registers once per second and stores the result in m.state."""
+    """Reads mapped values once per second and stores the result in m.state."""
     st = m.state
     y_names = list(m.y_map)
     while not stop.is_set():
@@ -144,6 +225,10 @@ def poll_loop(m, slave, client, stop, demo, d_base, y_base):
                 for k in m.d_map:
                     cur = st["d"][k] if st["d"][k] is not None else 50
                     st["d"][k] = max(0, cur + random.randint(-2, 2)) or 50
+            elif m.protocol == "s7":
+                with m.io_lock:
+                    payload = client.db_read(m.db, 0, 20)
+                    st["d"].update(decode_s7_words(payload, m.d_map))
             else:
                 with m.io_lock:
                     if not client.connected:      # TCP can drop; this reconnects
@@ -162,6 +247,8 @@ def poll_loop(m, slave, client, stop, demo, d_base, y_base):
             st["updated"] = time.strftime("%H:%M:%S")
         except Exception as e:  # keep running, show the error on the dashboard
             st["error"] = str(e)
+            if m.protocol == "s7":
+                st["connected"] = False
         stop.wait(1)
 
 
@@ -173,17 +260,65 @@ def models():
 
 @app.get("/api/machines")
 def machines():
-    return [m.summary() for m in MACHINES.values()]
+    with MACHINES_LOCK:
+        return [m.summary() for m in MACHINES.values()]
+
+
+@app.post("/api/machines")
+def add_s7_machine(req: S7MachineRequest):
+    name = req.name.strip()
+    if not name:
+        raise HTTPException(400, "Enter a machine name.")
+    if req.model not in S7_MODELS:
+        raise HTTPException(400, "Select a supported Siemens S7 model.")
+    try:
+        ip = str(ipaddress.IPv4Address(req.ip.strip()))
+    except ipaddress.AddressValueError:
+        raise HTTPException(400, "Enter a valid IPv4 address.")
+
+    with MACHINES_LOCK:
+        if any(m.protocol == "s7" and m.ip == ip and m.tcp_port == req.port for m in MACHINES.values()):
+            raise HTTPException(409, "A Siemens PLC with this IP address and TCP port is already configured.")
+        if any(m.name.casefold() == name.casefold() for m in MACHINES.values()):
+            raise HTTPException(409, f"A machine named '{name}' already exists.")
+        cfg = {
+            "id": max(MACHINES, default=0) + 1,
+            "name": name,
+            "protocol": "s7",
+            "model": req.model,
+            "ip": ip,
+            "tcp_port": req.port,
+            "rack": req.rack,
+            "slot": req.slot,
+            "db": req.db,
+            "d_map": S7_D_MAP,
+            "y_map": {},
+        }
+        SAVED_S7_MACHINES.append(cfg)
+        try:
+            _save_machines(SAVED_S7_MACHINES)
+        except OSError as e:
+            SAVED_S7_MACHINES.pop()
+            raise HTTPException(500, f"Could not save this PLC configuration: {e}")
+        machine = Machine(cfg)
+        MACHINES[machine.id] = machine
+        return machine.summary()
 
 
 @app.get("/api/overview")
 def overview():
-    return [m.summary() for m in MACHINES.values()]
+    with MACHINES_LOCK:
+        return [m.summary() for m in MACHINES.values()]
 
 
 @app.get("/api/ports")
 def ports(machine: int = 1):
     m = get_machine(machine)
+    if m.protocol == "s7":
+        return [
+            {"port": m.s7_port_id, "label": f"Siemens S7 - {m.name} ({m.ip}:{m.tcp_port})"},
+            {"port": "DEMO", "label": "DEMO (test without a PLC)"},
+        ]
     found = [{"port": p.device, "label": f"{p.device} - {p.description}"} for p in list_ports.comports()]
     found.append({"port": m.tcp_id, "label": f"Network - {m.name} ({m.ip}:{m.tcp_port})"})
     found.append({"port": "DEMO", "label": "DEMO (test without a PLC)"})
@@ -196,7 +331,9 @@ def connect(req: ConnectRequest, machine: int = 1):
     _disconnect(m)
     # the same real port / PLC cannot be used by two machines
     if req.port != "DEMO":
-        for o in MACHINES.values():
+        with MACHINES_LOCK:
+            others = list(MACHINES.values())
+        for o in others:
             if o is not m and o.state["connected"] and o.port == req.port:
                 raise HTTPException(409, f"{req.port} is already used by {o.name}.")
     mod = next((x for x in MODELS if x["id"] == req.model), None)
@@ -206,7 +343,21 @@ def connect(req: ConnectRequest, machine: int = 1):
     demo = req.port == "DEMO"
     client = None
     if not demo:
-        if req.port.startswith("TCP:"):
+        if m.protocol == "s7":
+            if req.model != m.model:
+                raise HTTPException(400, "The selected Siemens model does not match this machine configuration.")
+            if req.port != m.s7_port_id:
+                raise HTTPException(400, "The selected address does not match this Siemens PLC configuration.")
+            client = Snap7Client()
+            try:
+                client.connect(m.ip, m.rack, m.slot, tcp_port=m.tcp_port)
+            except Exception as e:
+                raise HTTPException(
+                    400,
+                    f"Cannot connect to {m.name} at {m.ip}:{m.tcp_port}: {e}. "
+                    "For S7-1200/1500, verify PUT/GET access is enabled and the DB is not optimized.",
+                )
+        elif req.port.startswith("TCP:"):
             try:
                 _, host, tcp_port = req.port.split(":")
                 client = ModbusTcpClient(host, port=int(tcp_port), timeout=2)
@@ -243,12 +394,17 @@ def _disconnect(m: Machine):
         m.thread.join(timeout=3)   # wait for the old poll thread to finish
         m.thread = None
     if m.client:
-        m.client.close()
+        if m.protocol == "s7":
+            m.client.disconnect()
+        else:
+            m.client.close()
         m.client = None
     m.port = None
     m.state.update(connected=False, demo=False, error=None, updated=None)
     m.clear_values()               # gauges show "--" instead of old values
-    if not any(x.state["connected"] for x in MACHINES.values()):
+    with MACHINES_LOCK:
+        other_machines = list(MACHINES.values())
+    if not any(x.state["connected"] for x in other_machines):
         _tokens.clear()            # output control locks when no link is open
 
 
@@ -261,7 +417,7 @@ def disconnect(machine: int = 1):
 @app.get("/api/data")
 def data(machine: int = 1):
     m = get_machine(machine)
-    return {**m.state, "id": m.id, "name": m.name}
+    return m.summary()
 
 
 # ---- Output control (write coil) ---------------------------------------------
@@ -352,6 +508,8 @@ def control_lock(request: Request, x_control_token: str = Header(default="")):
 def write_output(req: OutputRequest, request: Request, machine: int = 1,
                  x_control_token: str = Header(default="")):
     m = get_machine(machine)
+    if m.protocol == "s7":
+        raise HTTPException(409, "Output control is disabled for Siemens PLCs until an output map is configured.")
     ip = _ip(request)
     _require_token(x_control_token)
     if req.name not in m.y_map:
